@@ -146,7 +146,7 @@
         <div class="entrance-name">{{ entrance.name }}<span class="entrance-tag">系统入口</span></div>
         <div class="entrance-desc">{{ entrance.desc }}</div>
       </div>
-      <a v-if="entrance.url && entrance.url !== 'TODO'" class="entrance-go" :href="entrance.url" target="_blank" rel="noopener noreferrer">立即前往 →</a>
+      <a v-if="entrance.url && entrance.url !== 'TODO'" class="entrance-go" href="javascript:void(0)" @click="openEntrance">立即前往 →</a>
       <span v-else class="entrance-go entrance-go-disabled">链接维护中</span>
     </div>
     <div class="full-search-content" :class="{ 'is-reloading': loading && dataList.length }">
@@ -259,6 +259,7 @@ import {esQuerys, hotWords as fetchHotWords} from "@/api/fullSearch/fullSecrch";
 import WpsShow from '@/components/WpsShow'
 import Pagination from '@/components/Pagination'
 import {attachmentView,downLoadByCode} from "@/api/system/attachment";
+import {GetAuthCodes, GetAuthToken} from "@/api/system/client";
 
 export default {
   components: {WpsShow, Pagination},
@@ -665,8 +666,8 @@ export default {
       if (!append) {
         this.searchedKeyword = (this.queryParams.keyword || '').trim();
       }
-      // 第1页先清掉上次的 AI 联想词（点联想词触发的重查不重置，保持联想区稳定）
-      if (this.queryParams.pageNum === 1 && !append && !this.fromChipClick) { this.aiTerms = []; this.querysTerms = []; this.aiAsyncWords = []; this.didYouMean = ''; }
+      // 第1页先清掉上次的 AI 联想词
+      if (this.queryParams.pageNum === 1 && !append) { this.aiTerms = []; this.querysTerms = []; this.aiAsyncWords = []; this.didYouMean = ''; }
       // 请求序号：慢响应落地时若已有更新的请求则丢弃，防止旧结果覆盖新结果（如 × 联想词后的重查被初始搜索覆盖）
       const seq = (this._searchSeq = (this._searchSeq || 0) + 1);
       esQuerys(this.queryParams).then(response => {
@@ -685,7 +686,11 @@ export default {
           this.entrance = null;
           if (parts.length > 5 && parts[5]) {
             const seg = parts[5].split(';');
-            if (seg.length >= 3 && seg[0]) this.entrance = { name: seg[0], url: seg[1], desc: seg[2] };
+            if (seg.length >= 3 && seg[0]) this.entrance = {
+              name: seg[0], url: seg[1], desc: seg[2],
+              publicKey: seg[3] || '', appId: seg[4] || '',
+              authType: seg[5] || 'direct', redirectUrl: seg[6] || ''
+            };
           }
         }
 
@@ -714,14 +719,12 @@ export default {
         this.noMore = this.dataList.length >= this.realTotal || rows.length === 0;
         this.loading = false;
         this.loadingMore = false;
-        this.fromChipClick = false;
         if (!append) {
           // 新结果就位后平滑滚回顶部：配合保留旧列表，回顶是动画而不是瞬间跳闪
           this.$nextTick(() => this.scrollToTop());
         }
       }).catch(err => {
         if (seq !== this._searchSeq) return;
-        this.fromChipClick = false;
         console.error('全文检索失败', err);
         if (!append) {
           this.dataList = [];
@@ -970,8 +973,7 @@ export default {
     },
     // 合并两路联想词（主查询下发 + 异步AI扩词）：去重并剔除已×掉的词；任意一路后返回都不丢另一路
     mergeAiTerms() {
-      // 只增不减：从当前联想词开始，只追加新词（去重），避免点词后整表重建导致词被"删掉"
-      const merged = [...this.aiTerms];
+      const merged = [];
       for (const w of [...(this.querysTerms || []), ...(this.aiAsyncWords || [])]) {
         if (w && !this.removedTerms.includes(w) && !merged.includes(w)) merged.push(w);
       }
@@ -1069,12 +1071,29 @@ export default {
     // 用该联想词重新检索
     searchByTerm(w) {
       if (!w) return;
-      // 点词 = 用该词重新检索，但联想区保持稳定不重建
+      this.removedTerms = [];   // 换词检索，重置已移除的联想词
       this.queryParams.keyword = w;
       this.queryParams.pageNum = 1;
-      this.fromChipClick = true;   // 标记本次为点联想词触发，getList 里不重置联想词
       this.getList();
-      this.loadAiExpandAsync();
+      this.loadAiExpandAsync();  // 同步重新拉取 AI 扩词，避免点词后异步联想词丢失
+    },
+    // 入口卡片点击：按 authType 走单点登录跳转（与首页快捷入口一致）
+    openEntrance() {
+      const e = this.entrance;
+      if (!e || !e.url || e.url === 'TODO') return;
+      if (e.authType === 'italent') {
+        GetAuthToken().then(res => {
+          window.open(`https://oapi.italent.cn/SSO/AuthCenter?id_token=${res.authToken}`, '_blank');
+        }).catch(() => this.$message.error('获取认证令牌失败'));
+      } else if (e.authType === 'authcode' && e.publicKey) {
+        GetAuthCodes({ publicKey: e.publicKey }).then(res => {
+          let url = e.url.split('?')[0] + '?authCode=' + res.authCode;
+          if (e.redirectUrl) url += '&redirectUrl=' + encodeURIComponent(e.redirectUrl);
+          window.open(url, '_blank');
+        }).catch(() => this.$message.error('获取认证码失败'));
+      } else {
+        window.open(e.url, '_blank');
+      }
     },
     // 移除某个联想词：记录到 removedTerms 并立即重查，后端会把该词从扩展词中剔除，结果随之刷新
     removeTerm(i) {
