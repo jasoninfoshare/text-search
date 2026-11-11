@@ -13,8 +13,11 @@ import com.example.search.es.entity.SearchMoreBean;
 import com.example.search.es.service.ElasticService;
 import com.example.framework.web.service.TokenService;
 import com.example.search.domain.OaPublishContent;
+import com.example.search.domain.OaCollaborativeOffice;
+import com.example.search.domain.es.OaCollaborativeOfficeEs;
+import com.example.search.mapper.OaCollaborativeOfficeMapper;
 import com.example.search.service.OaPublishContentService;
-import com.example.search.service.impl.OaPublishContentServiceImpl;
+import com.example.search.service.OaPublishContentServiceImpl;
 import com.example.search.util.CustomDateFormat;
 import com.example.search.util.TextSegmenterUtils;
 import com.example.system.core.domain.model.LoginUser;
@@ -41,6 +44,7 @@ import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import tk.mybatis.mapper.entity.Example;
 
 @Slf4j
 @RestController
@@ -69,10 +73,61 @@ public class ElasticDetailController {
 	private com.example.system.service.ISysDeptService sysDeptService;
 
 	@Autowired
+	private com.example.system.mapper.SysRoleMapper roleMapper;
+
+	private static final java.util.List<String> FEN_GS_ROLE_KEYS = java.util.Arrays.asList(
+			"general_subcompany_leadership", "general_subcompany_partysecretary", "general_subcompany_manager",
+			"officialdoc_subcompany_outgoingclerk", "officialdoc_subcompany_incomingclerk");
+	private static final java.util.List<String> BEN_BU_ROLE_KEYS = java.util.Arrays.asList(
+			"general_company_departleadmanager", "general_company_departmanager",
+			"general_subcompany_departleadmanager", "general_subcompany_departmanager");
+
+	@Autowired
 	private org.springframework.data.redis.core.RedisTemplate<String, String> redisTemplate;
 
 	@Autowired
 	private co.elastic.clients.elasticsearch.ElasticsearchClient esClient;
+
+	@Autowired
+	private OaCollaborativeOfficeMapper oaCollaborativeOfficeMapper;
+
+	@Autowired
+	private com.example.search.util.CollaborativeEsContentHelper collaborativeEsContentHelper;
+
+	/** 协同办公纳入全文检索开关（白名单试点） */
+	@Value("${es.collaborative.enabled:false}")
+	private boolean collabEnabled;
+
+	/** 协同办公全文检索白名单用户ID，逗号分隔（试点：张三 10000001） */
+	@Value("${es.collaborative.allowedUserIds:}")
+	private String collabAllowedUserIds;
+
+	/** 协同办公全文检索白名单：开关开启且当前请求 userId 在白名单内 */
+	private boolean isCollabAllowed(Map<String, String> map) {
+		if (!collabEnabled || StringUtils.isEmpty(collabAllowedUserIds)) {
+			return false;
+		}
+		String uid = map.get("userId");
+		if (StringUtils.isEmpty(uid)) {
+			return false;
+		}
+		for (String allow : collabAllowedUserIds.split(",")) {
+			if (allow.trim().equals(uid.trim())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 协同办公 ES 索引是否已建（未首灌时为 false）；ES 异常按未建处理，保证检索主流程降级不炸 */
+	private boolean collabIndexExists() {
+		try {
+			return Boolean.TRUE.equals(elasticService.isExists("oa_collaborative_office"));
+		} catch (Exception e) {
+			log.warn("协同办公索引存在性检查失败，按未建降级: {}", e.getMessage());
+			return false;
+		}
+	}
 
 	/** 同义词表词条（用于搜索建议候选） */
 	@org.springframework.web.bind.annotation.GetMapping("/dictWords")
@@ -261,7 +316,7 @@ public class ElasticDetailController {
 		String sys = "你是一名熟悉某新能源集团业务与政企办公文档（公文、通知公告、新闻、制度文件）全文检索的关键词扩展专家。" +
 				"请根据用户输入的检索词，输出在**该集团业务语境下意思相同或高度相近、可互相替换**的中文表达，用于扩大检索召回。请严格按以下规则处理：\n" +
 				"(1)【核心原则】扩展词必须能在企业文档中直接替换原词而不改变检索意图，优先给出集团/行业内部的官方或惯用表述。严禁把\"同一领域/主题下的不同概念\"当成同义词。\n" +
-				"(2)【禁止扩展的类型】若检索词属于以下任一情况，直接输出空数组[]，禁止硬凑：完整或较长的制度文件名/通知标题、文号编号（如\"136号文件\"）、人名（如\"陶旭\"）、项目代号/活动名（如\"AKTD工作方案\"）、机构/公司名称、专有技术名词/产品名、节日/日期/地点、无真正同义词的单字/短语。\n" +
+				"(2)【禁止扩展的类型】若检索词属于以下任一情况，直接输出空数组[]，禁止硬凑：完整或较长的制度文件名/通知标题、文号编号（如\"136号文件\"）、人名（如\"张三\"）、项目代号/活动名（如\"XX专项工作方案\"）、机构/公司名称、专有技术名词/产品名、节日/日期/地点、无真正同义词的单字/短语。\n" +
 				"(3)【严禁主题相关但概念不同的词】这是最容易出错的规则。扩展词必须是原词的\"同义/近义\"说法，而不是同一主题下的其他关联概念。错误示例（必须避免）：\"算电协同\"是\"算力与电力协同/融合\"，不要扩展为\"源网荷储协同/源网荷储互动/源网荷储一体化\"（源网荷储是电源、电网、负荷、储能的协同，是另一个概念）；\"大模型\"不要扩展为\"人工智能/机器学习/深度学习/算法\"（过于宽泛）；\"智慧电厂\"不要扩展为\"智能电网/智慧能源/数字化转型\"；\"数据贯通\"不要扩展为\"数据治理/数据中台/数字化建设\"。\n" +
 				"(4)【禁止简单复合】禁止只通过在原词前后加字得到的复合词，例如：\"调研\"→\"调研报告\"、\"报销\"→\"报销流程\"、\"党建\"→\"党建工作\"；也禁止给出更宽泛或含义偏移的词，例如：\"评优\"→\"考核/评价/绩效\"、\"算电协同\"→\"电力\"或\"算力\"。\n" +
 				"(5)【短语处理规则】对【修饰语+中心词】的短语，优先替换中心词，再替换修饰语，组合成语义相近的完整短语，不要只替换一部分导致语义漂移。正确示例：\"数字化评优\"→[\"信息化评优\",\"数智化评优\",\"数字化评先\",\"数字化表彰\"]；\"智慧电厂\"→[\"智慧电站\",\"智慧场站\",\"智能电厂\",\"智慧新能源电厂\"]；\"数据贯通\"→[\"数据打通\",\"数据互联\",\"数据共享\",\"数据协同\"]；\"安可替代\"→[\"安全可靠应用替代\",\"信创替代\",\"国产化替代\"]；\"算电协同\"→[\"算力电力协同\",\"算电融合\",\"算力与电力协同\",\"算力与新能源协同\"]。\n" +
@@ -277,20 +332,20 @@ public class ElasticDetailController {
 		messages.add(new JSONObject().set("role", "assistant").set("content", "[\"信息化评优\",\"数智化评优\",\"数字化评先\",\"数字化表彰\"]"));
 		messages.add(new JSONObject().set("role", "user").set("content", "算电协同"));
 		messages.add(new JSONObject().set("role", "assistant").set("content", "[\"算力电力协同\",\"算电融合\",\"算力与电力协同\",\"算力与新能源协同\"]"));
-		messages.add(new JSONObject().set("role", "user").set("content", "陶旭"));
+		messages.add(new JSONObject().set("role", "user").set("content", "张三"));
 		messages.add(new JSONObject().set("role", "assistant").set("content", "[]"));
 		messages.add(new JSONObject().set("role", "user").set("content", keyword));
 		body.put("messages", messages);
 		body.put("temperature", 0.2);
 		body.put("max_tokens", 256);
 		body.put("chat_template_kwargs", new JSONObject().set("enable_thinking", false));
-		log.error("[AI扩词调试] 请求: url={}, keyword={}, body={}", aiExpandUrl, keyword, body.toString());
+		log.info("[AI扩词调试] 请求: url={}, keyword={}, body={}", aiExpandUrl, keyword, body.toString());
 		String resp = HttpUtil.createPost(aiExpandUrl)
 				.header("Content-Type", "application/json")
 				.body(body.toString())
 				.timeout(aiExpandTimeout)
 				.execute().body();
-		log.error("[AI扩词调试] 响应: {}", resp);
+		log.info("[AI扩词调试] 响应: {}", resp);
 		JSONObject obj = JSONUtil.parseObj(resp);
 		String content = obj.getJSONArray("choices").getJSONObject(0)
 				.getJSONObject("message").getStr("content");
@@ -420,15 +475,29 @@ public class ElasticDetailController {
 		}
 
 		try {
-			String indexName = "oa_publish_content,official_doc,oa_information_content";
 			String type = map.get("type");
+			// 协同办公（白名单试点）：type=6 仅白名单用户可查，其他人直接返回空结果；
+			// 索引未建（未首灌）时同样空结果降级，避免跨索引查询被 ES 拒绝拖垮"全部"
+			if ("6".equals(type) && (!isCollabAllowed(map) || !collabIndexExists())) {
+				List<OaPublishContent> emptyList = new ArrayList<>();
+				TableDataInfo<OaPublishContent> emptyData = TableDataInfo.getDataTable(emptyList);
+				emptyData.setTotal(0);
+				return emptyData;
+			}
+			String indexName = "oa_publish_content,official_doc,oa_information_content";
 			if(StringUtils.isNotEmpty(type)){
 				indexName = switch (type) {
 					// 公文数据同时落在 official_doc（公文系统）和 oa_publish_content（OA 发布）两个索引
 					case "99" -> "official_doc,oa_publish_content";
 					case "5" -> "oa_information_content";
+					// 协同办公（非白名单已在上方拦截返回空）
+					case "6" -> "oa_collaborative_office";
 					default -> "oa_publish_content";
 				};
+			}else if(isCollabAllowed(map) && collabIndexExists()){
+				// 全部页签：白名单用户且索引已建（已首灌）才追加协同办公索引
+				indexName = "oa_publish_content,official_doc,oa_information_content,oa_collaborative_office";
+				map.put("collabAllowed", "true");
 			}
 
 
@@ -511,7 +580,8 @@ public class ElasticDetailController {
 			// 让多词 AND 变为"词A分组 AND 词B分组"，组内同义词 OR——
 			// 否则扩展词平铺成 OR 会导致"借调 中纪委"被大量只含"纪委"不含"借调"的文档淹没
 			if (StringUtils.isNotEmpty(queryKw)) {
-				String[] tgTerms = queryKw.split("[\\s\\u3000,，、;；]+");
+				// 仅逗号（中英文）触发多词组合；空格/顿号/分号保留在关键词中按完整短语处理
+				String[] tgTerms = queryKw.split("[,，]+");
 				List<String> cleanTerms = new ArrayList<>();
 				for (String t : tgTerms) { if (StringUtils.isNotEmpty(t.trim())) cleanTerms.add(t.trim()); }
 				if (cleanTerms.size() > 1) {
@@ -650,6 +720,28 @@ public class ElasticDetailController {
 			}
 
 			// 执行 ES 查询
+			// 全文检索权限新模型：角色跟随人——按"角色所属公司/部门"过滤文档，不按当前部门。
+			// 换部门后角色在原部门仍生效（角色全量加载见 UserDetailsServiceImpl）。
+			try {
+				Long uid = StringUtils.isNotEmpty(map.get("userId")) ? Long.parseLong(map.get("userId")) : null;
+				if (uid != null) {
+					java.util.List<Long> rt = roleMapper.selectTenantIdsByUserIdAndRoleKeys(uid, FEN_GS_ROLE_KEYS);
+					java.util.List<Long> rd = roleMapper.selectDeptIdsByUserIdAndRoleKeys(uid, BEN_BU_ROLE_KEYS);
+					if (rt != null && !rt.isEmpty()) {
+						map.put("roleTenantIds", rt.stream().map(String::valueOf).collect(Collectors.joining(",")));
+					}
+					if (rd != null && !rd.isEmpty()) {
+						map.put("roleDeptIds", rd.stream().map(String::valueOf).collect(Collectors.joining(",")));
+					}
+					// 敏感组管控：角色所属部门为 党委组织部/纪委办公室/董事会办公室/财务部（含财务资金部）的人员，允许查看敏感组文档（工作需要）
+					java.util.List<String> deptNames = roleMapper.selectDeptNamesByUserIdAndRoleKeys(uid, BEN_BU_ROLE_KEYS);
+					if (deptNames != null && deptNames.stream().anyMatch(n -> n != null && (n.contains("党委组织部") || n.contains("纪委办公室") || n.contains("董事会办公室") || n.contains("财务部") || n.contains("财务资金部")))) {
+						map.put("roleSensitiveDept", "true");
+					}
+				}
+			} catch (Exception e) {
+				log.warn("查询角色所属公司/部门失败，退回按当前部门过滤: {}", e.getMessage());
+			}
 			// 裸名部门筛选时带上补全别名（如 办公室/党委办公室 → 公司本部>办公室/党委办公室），
 			// 让全路径格式存储的文档也能命中（ElasticServiceImpl 里做 OR）
 			String selDept = map.get("deptName");
@@ -711,6 +803,14 @@ public class ElasticDetailController {
 								OaPublishContent content = BeanUtil.toBean(item, OaPublishContent.class);
 								content.setEsIndex(finalIndexName);
 								content.setHisTasks(String.valueOf(item.get("hisTasks")));
+								// 协同办公等索引的业务类型标记透传给前端（走 params，不改返回实体）
+								try {
+									Object bizType = item.get("bizType");
+									if (bizType != null) content.getParams().put("bizType", bizType);
+									// 协同办公拟稿人一并透传
+									Object uName = item.get("userName");
+									if (uName != null) content.getParams().put("userName", uName);
+								} catch (Exception ignore) {}
 								// 透传语义命中标记（实体无此字段，走 params 带给前端）
 								try {
 									Object so = item.get("semanticOnly");
@@ -836,7 +936,8 @@ public class ElasticDetailController {
 				return false;
 			}).collect(Collectors.toList());
 			total = list.size();
-			realTotal = total; // 同步更新真实总数，避免前端显示"共 X 个结果"与实际数据不符
+			// realTotal 保持 ES 的去重真实命中数（uniqueCount），不覆写成当页条数——
+			// finalFilter 只过滤当前页，"共找到约 N 个结果"应反映全局命中量
 			System.out.println("[DEBUG-CTRL] after finalFilter listSize=" + list.size());
 		}
 
@@ -921,7 +1022,7 @@ public class ElasticDetailController {
 	@PostMapping("/test")
 	public AjaxResult test() {
 
-//		OaPublishContent oaPublishContent = oaPublishContentService.queryByPrimaryKey("${RECORD_ID}");
+//		OaPublishContent oaPublishContent = oaPublishContentService.queryByPrimaryKey("<docId>");
 //		OaPublishContent oaPublishContent1 = oaPublishContentService.queryByPrimaryKey("0");
 //		List<OaPublishContent> oaPublishContents = oaPublishContentService.queryAll();
 		try {
@@ -939,7 +1040,7 @@ public class ElasticDetailController {
 	@PostMapping("/testQuery")
 	public AjaxResult testQuery() {
 
-//		OaPublishContent oaPublishContent = oaPublishContentService.queryByPrimaryKey("${RECORD_ID}");
+//		OaPublishContent oaPublishContent = oaPublishContentService.queryByPrimaryKey("<docId>");
 //		OaPublishContent oaPublishContent1 = oaPublishContentService.queryByPrimaryKey("0");
 		List<OaPublishContent> oaPublishContents = oaPublishContentService.queryAll();
 		try {
@@ -951,6 +1052,61 @@ public class ElasticDetailController {
 		} catch (Exception e) {
 			e.printStackTrace();
 			return AjaxResult.error();
+		}
+	}
+
+	/** 协同办公全量灌入ES（白名单试点）：仅灌 status=1 已发布的协同单 */
+	@Log(title = "协同办公索引重建", businessType = BusinessType.OTHER)
+	@PostMapping("/rebuildCollaborative")
+	public AjaxResult rebuildCollaborative() {
+		if (!collabEnabled) {
+			return AjaxResult.error("协同办公检索功能已下线");
+		}
+		String index = "oa_collaborative_office";
+		try {
+			Example example = new Example(OaCollaborativeOffice.class);
+			example.createCriteria().andEqualTo("status", "1");
+			List<OaCollaborativeOffice> offices = oaCollaborativeOfficeMapper.selectByExample(example);
+			List<OaCollaborativeOfficeEs> docs = new ArrayList<>();
+			for (OaCollaborativeOffice office : offices) {
+				OaCollaborativeOfficeEs esDoc = OaCollaborativeOfficeEs.from(office);
+				if (esDoc.getId() == null) {
+					continue;
+				}
+				// 主表 content 列为空，正文在 wps_file 的 docx 正文文件里，逐条下载抽取补齐（单条失败只记日志，不中断整批）
+				collaborativeEsContentHelper.fillContent(office, esDoc);
+				docs.add(esDoc);
+			}
+			if (!elasticService.isExists(index)) {
+				// 显式建索引：与 official_doc_v3 对齐用 ik_smart（createIndex 反射映射用的 my_tokenizer ngram
+				// 会让 match_phrase 正文检索失效）；title/publishDeptName 带 keyword 子字段供 collapse/聚合；
+				// id/userId/deptId 必须用 long —— 跨索引排序 sort(id) 要求各索引类型一致，否则报
+				// "incompatible sort types: [STRING] and [LONG]" 整个查询失败
+				esClient.indices().create(c -> c.index(index)
+						.settings(st -> st.numberOfShards("1"))
+						.mappings(m -> m
+								.properties("id", p -> p.long_(k -> k))
+								.properties("userId", p -> p.long_(k -> k))
+								.properties("deptId", p -> p.long_(k -> k))
+								.properties("bizType", p -> p.keyword(k -> k))
+								.properties("status", p -> p.keyword(k -> k))
+								.properties("title", p -> p.text(t -> t.analyzer("ik_smart").fields("keyword", f -> f.keyword(k -> k.ignoreAbove(256)))))
+								.properties("content", p -> p.text(t -> t.analyzer("ik_smart").fields("keyword", f -> f.keyword(k -> k.ignoreAbove(256)))))
+								.properties("searchText", p -> p.text(t -> t.analyzer("ik_smart")))
+								.properties("publishDeptName", p -> p.text(t -> t.analyzer("ik_smart").fields("keyword", f -> f.keyword(k -> k.ignoreAbove(256)))))
+								.properties("userName", p -> p.text(t -> t.analyzer("ik_smart")))
+								.properties("publishTime", p -> p.date(d -> d))));
+			}
+			if (docs.isEmpty()) {
+				log.info("协同办公全量灌入ES：无已发布数据");
+				return AjaxResult.success(0);
+			}
+			elasticService.insertDocBulk(index, docs);
+			log.info("协同办公全量灌入ES完成，共 {} 条", docs.size());
+			return AjaxResult.success(docs.size());
+		} catch (Exception e) {
+			log.error("协同办公全量灌入ES失败", e);
+			return AjaxResult.error("协同办公全量灌入ES失败: " + e.getMessage());
 		}
 	}
 
@@ -1001,11 +1157,11 @@ public class ElasticDetailController {
 //			List<String> chunks = TextSegmenterUtils.splitByLength(text,50000);
 
 			Map<String, Object> jsonMap = new HashMap<>();
-			//${RECORD_ID} read.docx
-			//${RECORD_ID} 某内部通知文件.doc
-			//${RECORD_ID} 某内部通知文件.pdf
-			//${RECORD_ID} 某指导手册.docx
-			//${RECORD_ID} 某科技公司某指导手册通知〔2025〕号.docx
+			//<fileId> read.docx
+			//<fileId> 关于做好某年度专业技术职务任职资格评定工作的通知.doc
+			//<fileId> 关于做好某年度专业技术职务任职资格评定工作的通知.pdf
+			//<fileId> 某集团职称申报工作指导手册.docx
+			//<fileId> 某科技公司职称申报工作指导手册通知〔2025〕号.docx
 			jsonMap.put("file_id",fileId);
 			jsonMap.put("create_user","admin");
 			jsonMap.put("create_time","2025-04-18 02:27:33");
@@ -1153,8 +1309,8 @@ public class ElasticDetailController {
 	private static String stripRootCompany(String fn) {
 		if (fn == null) return null;
 		String r = fn;
-		while (r.startsWith("某新能源集团")) {
-			r = r.substring("某新能源集团".length());
+		while (r.startsWith("某新能源集团股份有限公司")) {
+			r = r.substring("某新能源集团股份有限公司".length());
 			if (r.startsWith(">")) r = r.substring(1);
 		}
 		return r;
@@ -1208,7 +1364,7 @@ public class ElasticDetailController {
 			for (String e : deptList) {
 				if (e == null || e.contains("#")) { enriched.add(e); continue; }
 				// 带根公司前缀的全路径条目：展示名去掉前缀（统一短格式），筛选值保持原样
-				if (e.startsWith("某新能源集团")) {
+				if (e.startsWith("某新能源集团股份有限公司")) {
 					enriched.add(stripRootCompany(e) + "#" + e);
 					continue;
 				}

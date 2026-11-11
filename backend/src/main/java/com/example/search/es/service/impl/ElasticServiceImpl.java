@@ -645,17 +645,42 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 	}
 
 	/**
-	 * 多词组合拆分：按空格/全角空格/逗号/顿号/分号拆分关键词，去空去重。
+	 * 多词组合拆分：仅按逗号（中英文）拆分关键词，去空去重。
 	 * 用于"燃机，项目经理"这类多词查询的 AND 召回。
+	 * 空格/顿号/分号不触发组合检索，保留在关键词中按完整短语处理。
 	 */
 	private static List<String> splitMultiTerms(String kw) {
 		List<String> terms = new ArrayList<>();
 		if (kw == null) return terms;
-		for (String t : kw.split("[\\s\\u3000,，、;；]+")) {
+		for (String t : kw.split("[,，]+")) {
 			String x = t.trim();
 			if (!x.isEmpty() && !terms.contains(x)) terms.add(x);
 		}
 		return terms;
+	}
+
+	/**
+	 * 时间筛选值转 epoch 毫秒（publishTime 为 long 类型）。
+	 * 支持 "yyyy-MM-dd"、"yyyy-MM-dd HH:mm:ss"、ISO 格式、纯数字 epoch；
+	 * endOfDay=true 且只给日期时补到当天 23:59:59.999。解析失败返回 null。
+	 */
+	private static Long parseTimeToEpoch(String time, boolean endOfDay) {
+		if (time == null || time.trim().isEmpty()) return null;
+		String t = time.trim();
+		try {
+			if (t.matches("^-?\\d+$")) return Long.parseLong(t);
+			java.time.LocalDateTime ldt;
+			if (t.matches("^\\d{4}-\\d{2}-\\d{2}$")) {
+				java.time.LocalDate d = java.time.LocalDate.parse(t);
+				ldt = endOfDay ? d.atTime(23, 59, 59, 999000000) : d.atStartOfDay();
+			} else {
+				ldt = java.time.LocalDateTime.parse(t.replace(' ', 'T'));
+				if (endOfDay) ldt = ldt.withNano(999000000);
+			}
+			return ldt.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+		} catch (Exception e) {
+			return null;
+		}
 	}
 
 	/**
@@ -837,6 +862,8 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 		String type = andConditions.get("type");
 		//	1全文，2标题
 		String method = andConditions.get("method");
+		// 协同办公白名单标记：控制器在"全部"页签为白名单用户追加协同索引时置入 true
+		String collabAllowed = andConditions.get("collabAllowed");
 		//搜索内容
 		String keyword = andConditions.get("keyword");
 		if(keyword == null){
@@ -867,36 +894,16 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 
 		//发布时间范围查询
 		if(startTime != null && !startTime.trim().isEmpty() && endTime != null && !endTime.trim().isEmpty()) {
-			if(type.equals("1")||type.equals("2")||type.equals("3")||type.equals("4")||type.equals("5")){
-				// startTime = Convert.ToDateTime(startTime);
-				// endTime = Convert.ToDateTime(endTime);
-				// 1. 解析成 Date
-                try {
-
-                    boolBuilder.must(q4 -> q4.range(r -> r.field("publishTime").from(startTime).to(endTime)));
-
-					/*Query query = Query.of(q -> q
-							.bool(q1 -> q1
-									.should(
-											Query.of(qr -> qr
-													.range(r -> r
-															.field("publish_time")
-															.gte(JsonData.of(startTime))  // 替代from
-															.lte(JsonData.of(endTime))  // 替代to
-													)
-											)
-									)
-									.minimumShouldMatch("1") // 至少匹配一个should条件
-							)
-					);
-					boolBuilder.must(query);*/
-                } catch (Exception e) {
-					log.error("publishTime 转换失败: {}", e.getMessage());
-                }
-            }else{
+			// 生产各索引 publishTime 均为 long（epoch 毫秒），日期字符串直接 range 会被 ES 拒绝导致全灭。
+			// 统一转为 epoch 毫秒；endTime 只有日期时补到当天 23:59:59.999，避免漏掉当天文档。
+			Long startMs = parseTimeToEpoch(startTime, false);
+			Long endMs = parseTimeToEpoch(endTime, true);
+			if (startMs != null && endMs != null) {
+				boolBuilder.must(q4 -> q4.range(r -> r.field("publishTime").from(String.valueOf(startMs)).to(String.valueOf(endMs))));
+			} else {
+				// 解析失败退回原值，兼容历史字符串日期索引
 				boolBuilder.must(q4 -> q4.range(r -> r.field("publishTime").from(startTime).to(endTime)));
 			}
-
 		}
 		boolean a = false;
 		boolean b = false;
@@ -934,10 +941,30 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 						}
 					}
 					if(b){
-						boolBuilder.must(q2 -> q2.match(m -> m.field("tenantId").query(tenantId)));
+						// 新模型：优先按角色所属公司（roleTenantIds）过滤；为空退回当前 tenantId
+						String rtStr = andConditions.get("roleTenantIds");
+						if (StringUtils.isNotEmpty(rtStr)) {
+							List<FieldValue> tids = new ArrayList<>();
+							for (String s : rtStr.split(",")) { try { tids.add(FieldValue.of(Long.parseLong(s.trim()))); } catch (Exception ignore) {} }
+							if (!tids.isEmpty()) {
+								boolBuilder.must(q2 -> q2.terms(t -> t.field("tenantId").terms(ts -> ts.value(tids))));
+							}
+						} else {
+							boolBuilder.must(q2 -> q2.match(m -> m.field("tenantId").query(tenantId)));
+						}
 					}
 					if(c){
-						boolBuilder.must(q2 -> q2.match(m -> m.field("deptId").query(deptId)));
+						// 新模型：优先按角色所属部门（roleDeptIds）过滤；为空退回当前 deptId
+						String rdStr = andConditions.get("roleDeptIds");
+						if (StringUtils.isNotEmpty(rdStr)) {
+							List<FieldValue> dids = new ArrayList<>();
+							for (String s : rdStr.split(",")) { try { dids.add(FieldValue.of(Long.parseLong(s.trim()))); } catch (Exception ignore) {} }
+							if (!dids.isEmpty()) {
+								boolBuilder.must(q2 -> q2.terms(t -> t.field("deptId").terms(ts -> ts.value(dids))));
+							}
+						} else {
+							boolBuilder.must(q2 -> q2.match(m -> m.field("deptId").query(deptId)));
+						}
 					}
 					if(!a && !b && !c){
 						List<FieldValue> userIds = Arrays.asList(FieldValue.of(Long.parseLong(userId)));
@@ -962,6 +989,9 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 							));
 					boolBuilder.must(query);
 				}
+			}else if(type.equals("6")){
+				// 协同办公（白名单试点）：白名单已在控制器层拦截，此处不加角色/userIds过滤，仅 term bizType=xtbg 防脏数据
+				boolBuilder.must(q2 -> q2.term(t -> t.field("bizType").value("xtbg")));
 			}else{
 				if(!"5".equals(type)){
 					boolBuilder.must(q2 -> q2.match(m -> m.field("types").query(type)));
@@ -980,6 +1010,10 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			));
 			// 公开：信息公开/资讯索引
 			vis.should(q -> q.term(t -> t.field("_index").value("oa_information_content")));
+			// 协同办公索引仅白名单用户纳入"全部"检索（试点，控制器 collabAllowed 标记兜底）
+			if ("true".equals(collabAllowed)) {
+				vis.should(q -> q.term(t -> t.field("_index").value("oa_collaborative_office")));
+			}
 			// 公文范围：official_doc + oa_publish_content 中 types=4 的公文公告
 			BoolQuery.Builder docScope = new BoolQuery.Builder();
 			docScope.should(q -> q.term(t -> t.field("_index").value("official_doc")));
@@ -1012,10 +1046,30 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			BoolQuery.Builder docPerm = new BoolQuery.Builder();
 			docPerm.must(Query.of(q -> q.bool(docScope.build())));
 			if(b){
-				docPerm.must(q2 -> q2.match(m -> m.field("tenantId").query(tenantId)));
+				// 新模型：优先按角色所属公司（roleTenantIds）过滤；为空退回当前 tenantId
+				String rtStr = andConditions.get("roleTenantIds");
+				if (StringUtils.isNotEmpty(rtStr)) {
+					List<FieldValue> tids = new ArrayList<>();
+					for (String s : rtStr.split(",")) { try { tids.add(FieldValue.of(Long.parseLong(s.trim()))); } catch (Exception ignore) {} }
+					if (!tids.isEmpty()) {
+						docPerm.must(q2 -> q2.terms(t -> t.field("tenantId").terms(ts -> ts.value(tids))));
+					}
+				} else {
+					docPerm.must(q2 -> q2.match(m -> m.field("tenantId").query(tenantId)));
+				}
 			}
 			if(c){
-				docPerm.must(q2 -> q2.match(m -> m.field("deptId").query(deptId)));
+				// 新模型：优先按角色所属部门（roleDeptIds）过滤；为空退回当前 deptId
+				String rdStr = andConditions.get("roleDeptIds");
+				if (StringUtils.isNotEmpty(rdStr)) {
+					List<FieldValue> dids = new ArrayList<>();
+					for (String s : rdStr.split(",")) { try { dids.add(FieldValue.of(Long.parseLong(s.trim()))); } catch (Exception ignore) {} }
+					if (!dids.isEmpty()) {
+						docPerm.must(q2 -> q2.terms(t -> t.field("deptId").terms(ts -> ts.value(dids))));
+					}
+				} else {
+					docPerm.must(q2 -> q2.match(m -> m.field("deptId").query(deptId)));
+				}
 			}
 			if(!a && !b && !c){
 				List<FieldValue> userIds = Arrays.asList(FieldValue.of(Long.parseLong(userId)));
@@ -1033,6 +1087,30 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			if (StringUtils.isNotEmpty(docType) && !"null".equals(docType)){
 				boolBuilder.must(q->q.term(t->t.field("docType").value(docType)));
 			}
+		}
+		// 敏感组管控：党委组织部/纪委办公室文档 + 敏感关键词标题，仅公司领导/敏感部门人员可见；
+		// admin/general_system_admin 等中层管理员同样排除（防止敏感任免/处分/薪酬文档被随意检索）
+		boolean canSeeSensitive = Arrays.stream(rolesArr).anyMatch(r ->
+				"general_company_leadership".equalsIgnoreCase(r) || "general_company_manager".equalsIgnoreCase(r) || "general_company_partysecretary".equalsIgnoreCase(r))
+				|| "true".equals(andConditions.get("roleSensitiveDept"));
+		log.info("[敏感组] canSeeSensitive={}", canSeeSensitive);
+		if (!canSeeSensitive) {
+			BoolQuery.Builder sg = new BoolQuery.Builder();
+			sg.should(q -> q.match(m -> m.field("publishDeptName").query("党委组织部")));
+			sg.should(q -> q.match(m -> m.field("publishDeptName").query("纪委办公室")));
+			sg.should(q -> q.match(m -> m.field("publishDeptName").query("董事会办公室")));
+			sg.should(q -> q.match(m -> m.field("publishDeptName").query("财务部")));
+			sg.should(q -> q.match(m -> m.field("publishDeptName").query("财务资金部")));
+			sg.should(q -> q.match(m -> m.field("draftUnit").query("党委组织部")));
+			sg.should(q -> q.match(m -> m.field("draftUnit").query("纪委办公室")));
+			sg.should(q -> q.match(m -> m.field("draftUnit").query("董事会办公室")));
+			sg.should(q -> q.match(m -> m.field("draftUnit").query("财务部")));
+			sg.should(q -> q.match(m -> m.field("draftUnit").query("财务资金部")));
+			String[] sensitiveWords = {"任职决定", "人事任免", "职务聘任", "解聘", "处分", "考察人选", "公示", "薪酬", "纪委", "上市", "IPO", "招股", "挂牌", "证券"};
+			for (String w : sensitiveWords) {
+				sg.should(q -> q.wildcard(wc -> wc.field("title.keyword").value("*" + w + "*")));
+			}
+			boolBuilder.mustNot(Query.of(q -> q.bool(sg.build())));
 		}
 		// aiExpand=false 时进入精确模式：不做分词 AND 兜底，只按完整关键词短语/子串匹配
 		boolean exactMode = !"true".equalsIgnoreCase(andConditions.get("requestAiExpand"));
@@ -1173,6 +1251,11 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 		System.out.println(query.toString());
 		// 支持逗号分隔的多索引查询
 		List<String> indexNames = Arrays.asList(indexName.split(","));
+		// 协同办公内容多为正文命中，与公文标题高权命中同场排序时会沉底；
+		// 白名单试点期给协同索引 5 倍索引级提权，保证"全部"页签下协同结果可见（只影响含该索引的查询）
+		List<Map<String, Double>> collabBoost = indexNames.contains("oa_collaborative_office")
+				? java.util.Collections.singletonList(java.util.Collections.singletonMap("oa_collaborative_office", 5.0))
+				: null;
 		final Query deptFilterQueryFinal = deptFilterQuery;
 		try {
 			long searchStart = System.currentTimeMillis();
@@ -1189,6 +1272,9 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 								.aggregations("deptAgg", ag -> ag.terms(t -> t.field("publishDeptName.keyword").size(20)))
 								.aggregations("deptAgg2", ag -> ag.terms(t -> t.field("draftUnit.keyword").size(20)))
 								.query(q -> q.bool(query));
+							if (collabBoost != null) {
+								s.indicesBoost(collabBoost);
+							}
 						if (deptFilterQueryFinal != null) {
 							// 部门筛选在 post_filter：聚合不看它，命中与总数看它
 							s.postFilter(deptFilterQueryFinal);
@@ -1475,6 +1561,16 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			String fullMap = String.valueOf(source.get("fullMap"));
 			// 超大文本截断，避免 extractParagraphsWithKeyword 处理几 MB 的漏洞通报/附件清单导致接口超时
 			String fullText = stringBuffer.toString();
+			// 信息公开等索引正文是附件元数据 JSON：先转成"附件：文件名"再做片段提取，
+			// 否则命中关键词在 fileName 里时会把裸 JSON 当片段直接展示
+			if (fullText.contains("\"fileType\":\"attributes\"") && fullText.contains("\"fileName\"")) {
+				java.util.regex.Matcher am0 = java.util.regex.Pattern.compile("\"fileName\"\\s*:\\s*\"([^\"]+)\"").matcher(fullText);
+				List<String> names0 = new ArrayList<>();
+				while (am0.find()) names0.add(am0.group(1));
+				if (!names0.isEmpty()) {
+					fullText = names0.stream().map(n -> "附件：" + n).collect(Collectors.joining("；"));
+				}
+			}
 			if (fullText.length() > 200 * 1024) {
 				// 超大文本截断，避免 extractParagraphsWithKeyword 处理几 MB 的漏洞通报/附件清单导致接口超时；
 				// 但若首个命中词（原词/扩展词）在截断范围之外，片段里就看不到高亮词（看起来像没匹配）——
@@ -1502,16 +1598,27 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 				map.put("content", JSONObject.toJSONString(contextFileList));
 			} else {
 				String collect = stringBuffer.toString();
-				try {
-					List<Map<String, String>> maps = JSONObject.parseObject(collect, new TypeReference<List<Map<String, String>>>() {
-					});
-					collect = maps.stream().map(re -> re.values().stream().collect(Collectors.toList()).get(0))
-							.filter(str -> StringUtils.isNotEmpty(str))
-							.map(html -> Jsoup.parse(html).text())
-							.collect(Collectors.joining(";"));
-				} catch (Exception e) {
-					log.info("分析失败!");
-					collect = Jsoup.parse(collect).text();
+				// 信息公开等索引的正文是附件元数据 JSON（含 fileName + fileType=attributes），
+				// 直接显示附件名，避免把 url/fileId 等元数据裸 JSON 展示给用户
+				if (collect.contains("\"fileType\":\"attributes\"") && collect.contains("\"fileName\"")) {
+					java.util.regex.Matcher am = java.util.regex.Pattern.compile("\"fileName\"\\s*:\\s*\"([^\"]+)\"").matcher(collect);
+					List<String> names = new ArrayList<>();
+					while (am.find()) names.add(am.group(1));
+					if (!names.isEmpty()) {
+						collect = names.stream().map(n -> "附件：" + n).collect(Collectors.joining("；"));
+					}
+				} else {
+					try {
+						List<Map<String, String>> maps = JSONObject.parseObject(collect, new TypeReference<List<Map<String, String>>>() {
+						});
+						collect = maps.stream().map(re -> re.values().stream().collect(Collectors.toList()).get(0))
+								.filter(str -> StringUtils.isNotEmpty(str))
+								.map(html -> Jsoup.parse(html).text())
+								.collect(Collectors.joining(";"));
+					} catch (Exception e) {
+						log.info("分析失败!");
+						collect = Jsoup.parse(collect).text();
+					}
 				}
 				// 对扩展词也做高亮：黄色字体，无背景
 				if (expandTerms != null) {
@@ -1555,17 +1662,24 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			Object filePath = source.get("file_path");
 			map.put("filePath", filePath);
 			//时间
-			String createTime = StringUtils.isNotNull(source.get("createTime"))?source.get("createTime").toString():(StringUtils.isNotNull(source.get("publishTime"))?source.get("publishTime").toString():null);
+			Object timeVal = StringUtils.isNotNull(source.get("createTime")) ? source.get("createTime") : source.get("publishTime");
+			// 协同办公等新索引 publishTime 存的是 epoch 毫秒数值，格式化成统一时间串（老索引为字符串原样返回）
+			String createTime = timeVal instanceof Number
+					? new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date(((Number) timeVal).longValue()))
+					: (timeVal != null ? timeVal.toString() : null);
 
 			map.put("createTime", createTime);
 			map.put("esIndex", hit.index());
 			map.put("createUser",source.get("create_user"));
 			map.put("tenantId",source.get("tenant_id"));
 			map.put("publishDeptId",source.get("publish_dept_id"));
-			// 公文没有 publish_dept_name 时，用 draftUnit 作为部门名
+			// 公文没有 publish_dept_name 时，用 draftUnit 作为部门名；协同办公等 camelCase 索引再兜底 publishDeptName
 			Object pubDeptName = source.get("publish_dept_name");
 			if (pubDeptName == null || StringUtils.isEmpty(String.valueOf(pubDeptName))) {
 				pubDeptName = source.get("draftUnit");
+			}
+			if (pubDeptName == null || StringUtils.isEmpty(String.valueOf(pubDeptName))) {
+				pubDeptName = source.get("publishDeptName");
 			}
 			map.put("publishDeptName", pubDeptName);
 			map.put("draftUnit",source.get("draftUnit"));
@@ -1586,6 +1700,16 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			map.put("userIds",source.get("userIds"));
 			map.put("procState",source.get("procState"));
 			map.put("deptId",source.get("deptId"));
+			// 协同办公业务类型标记（xtbg），透传给前端区分结果来源
+			Object bizTypeVal = source.get("bizType");
+			if (bizTypeVal != null) {
+				map.put("bizType", bizTypeVal);
+			}
+			// 协同办公拟稿人透传（OaPublishContent 无此字段，控制层经 params 带给前端）
+			Object userNameVal = source.get("userName");
+			if (userNameVal != null) {
+				map.put("userName", userNameVal);
+			}
 			map.put("tenantId",source.get("tenantId"));
 			map.put("publishTime",createTime);
 			if(map.get("content")==null){

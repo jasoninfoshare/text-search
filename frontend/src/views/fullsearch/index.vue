@@ -30,6 +30,9 @@
         <span class="ai-dot"></span>
         <span class="ai-label">AI 扩词</span>
       </button>
+      <div v-if="!aiExpand && aiExpandManuallyOff" class="ai-close-tip">
+        <i class="el-icon-info"></i>已关闭，组合检索不再自动开启
+      </div>
       <button class="g-search-btn" @click="doSearch">
         <i class="el-icon-search"></i>
         <span>搜索</span>
@@ -53,15 +56,23 @@
     <div class="fs-filter">
       <!-- 类别标签 + 筛选工具：Google 式一行布局（分类在左、筛选在右） -->
       <div class="fs-tabs-bar">
-        <div class="fs-tabs" ref="mainTabs">
-          <span class="fs-tab-bg" :style="mainTabBgStyle"></span>
-          <span
-            v-for="c in categories"
-            :key="c.value"
-            class="fs-tab"
-            :class="{ active: queryParams.type === c.value }"
-            @click="selectCategory(c.value)"
-          >{{ c.label }}</span>
+        <div class="fs-tabs-wrap" :class="{ 'is-overflow': tabsOverflow, 'is-at-end': tabsAtEnd }">
+          <button v-if="tabsOverflow" class="fs-tabs-arrow" type="button" title="向左滚动页签" :disabled="tabsAtStart" @click="scrollTabs(-1)">
+            <i class="el-icon-arrow-left"></i>
+          </button>
+          <div class="fs-tabs" ref="mainTabs" @scroll="updateTabsArrowState">
+            <span class="fs-tab-bg" :style="mainTabBgStyle"></span>
+            <span
+              v-for="c in categories"
+              :key="c.value"
+              class="fs-tab"
+              :class="{ active: queryParams.type === c.value }"
+              @click="selectCategory(c.value)"
+            >{{ c.label }}</span>
+          </div>
+          <button v-if="tabsOverflow" class="fs-tabs-arrow" type="button" title="向右滚动页签" :disabled="tabsAtEnd" @click="scrollTabs(1)">
+            <i class="el-icon-arrow-right"></i>
+          </button>
         </div>
         <div class="fs-filter-right">
           <!-- 检索范围：默认全文 -->
@@ -95,8 +106,8 @@
             end-placeholder="结束日期"
             :picker-options="pickerOptions">
           </el-date-picker>
-          <!-- 部门筛选：选中值可能很长，悬停显示完整名称；固定在筛选组最后 -->
-          <span :title="deptSelectedLabel" style="display:inline-flex">
+          <!-- 部门筛选：选中值可能很长，悬停显示完整名称；固定在筛选组最后，弹性宽度吸收窄屏空间变化 -->
+          <span class="fs-sel-dept-wrap" :title="deptSelectedLabel">
             <el-select class="fs-sel-dept" size="small" style="width:320px" v-model="selectedDept" @change="onDeptChange" placeholder="全部部门" clearable>
               <el-option label="全部部门" value=""></el-option>
               <el-option v-for="d in deptList" :key="d" :label="deptLabelOf(d)" :value="deptValueOf(d)"></el-option>
@@ -122,7 +133,7 @@
         <span class="fs-count">
           共找到约 <b>{{ realTotal }}</b> 个结果
           <span v-if="realTotal > total" class="fs-count-note">（已按时间精选前 {{ total }} 条）</span>
-          <span v-if="multiTermsHint" class="fs-multi-hint">组合检索：{{ multiTermsHint }}（同时包含）</span>
+          <span v-if="multiTermsHint && aiExpand" class="fs-multi-hint">组合检索：{{ multiTermsHint }}（同时包含）</span>
           <span v-if="realTotal > 500" class="fs-many-hint">结果较多，建议加部门/时间筛选，或换个更精确的词</span>
           <span class="fs-scope-note" title="更早的历史文件在老 OA 系统，暂未收录">范围：2025-08 起</span>
         </span>
@@ -175,8 +186,10 @@
                   <a v-if="item.bestFragment.url" href="javascript:void(0)" class="file-link" @click.stop="openTargetFile(item.bestFragment)">{{ item.bestFragment.title }}</a>
                   <span v-else>{{ item.bestFragment.title }}</span>
                 </span>
-                <span v-if="item.bestFragment.type" class="meta-item"><el-tag size="mini" :type="resultTypeTag(item.bestFragment.type, item.types)">{{ resultTypeFormatter(item.bestFragment.type, item.types) }}</el-tag></span>
-                <span v-if="item.createTime" class="meta-item"><i class="el-icon-time"></i>{{ item.createTime.substring(0,10) }}</span>
+                <span v-if="item.bestFragment.type" class="meta-item"><el-tag size="mini" :type="resultTypeTag(item.bestFragment.type, item.types, bizTypeOf(item))">{{ resultTypeFormatter(item.bestFragment.type, item.types, bizTypeOf(item)) }}</el-tag></span>
+                <span v-if="item.createTime || item.publishTime" class="meta-item"><i class="el-icon-time"></i>{{ String(item.createTime || item.publishTime).substring(0,10) }}</span>
+                <span v-if="bizTypeOf(item) === 'xtbg' && item.publishDeptName" class="meta-item"><i class="el-icon-office-building"></i>{{ item.publishDeptName }}</span>
+                <span v-if="bizTypeOf(item) === 'xtbg' && collabUserName(item)" class="meta-item"><i class="el-icon-user"></i>{{ collabUserName(item) }}</span>
                 <span v-if="item.results.length > 1" class="meta-more">命中 {{ item.results.length - 1 }} 处</span>
                 <span v-if="item.params && item.params.semanticOnly" class="semantic-badge" title="语义召回补充：内容与搜索词相关，但不含搜索词原文">语义相关</span>
               </div>
@@ -260,6 +273,7 @@ import WpsShow from '@/components/WpsShow'
 import Pagination from '@/components/Pagination'
 import {attachmentView,downLoadByCode} from "@/api/system/attachment";
 import {GetAuthCodes, GetAuthToken} from "@/api/system/client";
+import {portalOfficeDetail} from "@/api/office/office";
 
 export default {
   components: {WpsShow, Pagination},
@@ -270,6 +284,9 @@ export default {
       // 主导航滑动胶囊 / 二级类型滑动下划线的位置状态（由实际 tab 测量）
       mainTabBg: { left: 0, top: 0, width: 0, height: 0, ready: false },
       subtabInk: { left: 0, width: 0, ready: false },
+      tabsOverflow: false,
+      tabsAtStart: true,
+      tabsAtEnd: false,
       total: 0,
       realTotal: 0,
       datePreset: '',
@@ -294,14 +311,8 @@ export default {
       hotWords: [],
       dictWords: [],
       aiExpand: false,
-      categories: [
-        { label: '全部', value: '' },
-        { label: '公文', value: '99' },
-        { label: '集团新闻', value: '1' },
-        { label: '子公司动态', value: '2' },
-        { label: '通知公告', value: '3' },
-        { label: '信息公开', value: '5' },
-      ],
+      // 用户手动关闭过 AI 扩词：本次会话内组合检索不再自动开启（尊重用户选择）
+      aiExpandManuallyOff: false,
       // 公文二级类型
       docTypes: [
         { label: '全部', value: '' },
@@ -398,9 +409,10 @@ export default {
       this.bindScroll();
       this.updateMainTabBg();
       this.updateSubtabInk();
+      this.updateTabsOverflow();
     });
-    // 窗口尺寸变化时重新测量指示器位置
-    this._tabResizeHandler = () => { this.updateMainTabBg(); this.updateSubtabInk(); };
+    // 窗口尺寸变化时重新测量指示器位置与页签溢出状态
+    this._tabResizeHandler = () => { this.updateMainTabBg(); this.updateSubtabInk(); this.updateTabsOverflow(); };
     window.addEventListener('resize', this._tabResizeHandler, { passive: true });
     // 滚动触发正常态↔收缩态切换（tab 压缩变形），需要重新测量滑动胶囊，否则旧尺寸胶囊会压到相邻 tab
     this._tabScrollHandler = () => {
@@ -422,10 +434,11 @@ export default {
     if (this._stuckMeasureTimer) clearTimeout(this._stuckMeasureTimer);
   },
   watch: {
-    // 主导航切换：搜索的同时滑动胶囊
+    // 主导航切换：搜索的同时滑动胶囊，激活项滚入完整视区
     'queryParams.type'() {
       this.updateMainTabBg();
       this.updateSubtabInk();
+      this.scrollActiveMainTab();
     },
     // 正常态↔收缩态切换：tab 压缩是 .28s CSS 过渡，立即量会拿到未压缩的旧尺寸（胶囊过宽被相邻 tab 切角），
     // 延迟到过渡结束后再重新测量
@@ -434,6 +447,7 @@ export default {
       this._stuckMeasureTimer = setTimeout(() => {
         this.updateMainTabBg();
         this.updateSubtabInk();
+        this.updateTabsOverflow();
       }, 340);
     },
     // 二级类型切换：滑动下划线
@@ -488,6 +502,17 @@ export default {
     localStorage.setItem('full_serach_query_params', JSON.stringify(obj));
   },
   computed: {
+    // 主导航类别（协同办公检索已下线，不再提供该页签）
+    categories() {
+      return [
+        { label: '全部', value: '' },
+        { label: '公文', value: '99' },
+        { label: '集团新闻', value: '1' },
+        { label: '子公司动态', value: '2' },
+        { label: '通知公告', value: '3' },
+        { label: '信息公开', value: '5' },
+      ];
+    },
     // 主导航滑动胶囊样式：transform 位移 + 宽高，过渡由 CSS 负责
     mainTabBgStyle() {
       const b = this.mainTabBg;
@@ -507,10 +532,10 @@ export default {
         opacity: k.ready ? 1 : 0
       };
     },
-    // 多词组合提示：逗号/空格/顿号/分号分隔的多词查询时，告知用户按"同时包含"检索
+    // 多词组合提示：仅逗号（中英文）分隔的多词查询时，告知用户按"同时包含"检索；空格等按完整短语处理
     multiTermsHint() {
       const kw = (this.searchedKeyword || '').trim();
-      const parts = kw.split(/[\s　,，、;；]+/).filter(Boolean);
+      const parts = kw.split(/[,，]+/).filter(Boolean);
       return parts.length > 1 ? parts.join(' + ') : '';
     },
     // 部门下拉当前选中项的完整展示名（悬停 tooltip 用；列表里没有时兜底回原值）
@@ -535,6 +560,33 @@ export default {
           height: active.offsetHeight,
           ready: true
         };
+      });
+    },
+    // 页签总宽超出可视区时，显示左右滚动箭头与右缘渐隐
+    updateTabsOverflow() {
+      this.$nextTick(() => {
+        const el = this.$refs.mainTabs;
+        this.tabsOverflow = !!el && el.scrollWidth > el.clientWidth + 4;
+        this.updateTabsArrowState();
+      });
+    },
+    // 到最左/最右端时对应箭头置灰，避免无效点击
+    updateTabsArrowState() {
+      const el = this.$refs.mainTabs;
+      if (!el) return;
+      this.tabsAtStart = el.scrollLeft <= 2;
+      this.tabsAtEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 2;
+    },
+    scrollTabs(dir) {
+      const el = this.$refs.mainTabs;
+      if (el) el.scrollBy({ left: dir * 240, behavior: 'smooth' });
+    },
+    // 选中的页签自动滚动到完整可见位置，避免激活项被截断
+    scrollActiveMainTab() {
+      this.$nextTick(() => {
+        const wrap = this.$refs.mainTabs;
+        const active = wrap && wrap.querySelector('.fs-tab.active');
+        if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       });
     },
     // 测量并移动二级类型滑动下划线到当前激活项
@@ -630,6 +682,13 @@ export default {
         return;
       }
       if (!append) {
+        // 逗号多词组合检索：首次自动开启 AI 扩词提高召回；用户手动关闭过则本次会话不再自动开。
+        // 放在 getList 而不是 doSearch：热门/历史/联想词 chips 走 searchByTerm 直接调 getList，也要生效
+        const kw = (this.queryParams.keyword || '').trim();
+        if (/[,，]/.test(kw) && !this.aiExpand && !this.aiExpandManuallyOff) {
+          this.aiExpand = true;
+          this.queryParams.aiExpand = true;
+        }
         // 重新搜索不清空旧列表：保持页面高度稳定，否则骨架屏塌高会让浏览器把滚动位置瞬间钳回顶部（跳闪）
         this.noMore = false;
       }
@@ -666,8 +725,8 @@ export default {
       if (!append) {
         this.searchedKeyword = (this.queryParams.keyword || '').trim();
       }
-      // 第1页先清掉上次的 AI 联想词
-      if (this.queryParams.pageNum === 1 && !append) { this.aiTerms = []; this.querysTerms = []; this.aiAsyncWords = []; this.didYouMean = ''; }
+      // 第1页先清掉上次的 AI 联想词（点联想词触发的重查不重置，保持联想区稳定）
+      if (this.queryParams.pageNum === 1 && !append && !this.fromChipClick) { this.aiTerms = []; this.querysTerms = []; this.aiAsyncWords = []; this.didYouMean = ''; }
       // 请求序号：慢响应落地时若已有更新的请求则丢弃，防止旧结果覆盖新结果（如 × 联想词后的重查被初始搜索覆盖）
       const seq = (this._searchSeq = (this._searchSeq || 0) + 1);
       esQuerys(this.queryParams).then(response => {
@@ -700,8 +759,14 @@ export default {
             row.results = this.dedupFragments(JSON.parse(row.content));
             row.bestFragment = this.bestFragment(row);
           } catch (e) {
-            row.results = [];
-            row.bestFragment = null;
+            // 协同办公 content 为纯文本：包一层片段结构，复用现有结果卡片渲染
+            if (this.bizTypeOf(row) === 'xtbg' && row.content) {
+              row.results = [{ type: 'content', title: '', content: row.content }];
+              row.bestFragment = row.results[0];
+            } else {
+              row.results = [];
+              row.bestFragment = null;
+            }
           }
         }
         // 精确命中的结果排前面，相关结果排后面（仅相关度排序时）
@@ -719,12 +784,14 @@ export default {
         this.noMore = this.dataList.length >= this.realTotal || rows.length === 0;
         this.loading = false;
         this.loadingMore = false;
+        this.fromChipClick = false;
         if (!append) {
           // 新结果就位后平滑滚回顶部：配合保留旧列表，回顶是动画而不是瞬间跳闪
           this.$nextTick(() => this.scrollToTop());
         }
       }).catch(err => {
         if (seq !== this._searchSeq) return;
+        this.fromChipClick = false;
         console.error('全文检索失败', err);
         if (!append) {
           this.dataList = [];
@@ -856,12 +923,6 @@ export default {
       this.sugVisible = false;
       this.queryParams.pageNum = 1;
       this.removedTerms = [];   // 新检索重置已移除的联想词
-      // 多词组合（逗号/空格/顿号/分号分隔）自动开启 AI 扩词，提高召回
-      const kw = (this.queryParams.keyword || '').trim();
-      if (/[\s　,，、;；]+/.test(kw) && !this.aiExpand) {
-        this.aiExpand = true;
-        this.queryParams.aiExpand = true;
-      }
       this.getList();
       this.loadRelatedSearches();
       this.loadAiExpandAsync();
@@ -888,7 +949,8 @@ export default {
     toggleAiExpand() {
       this.aiExpand = !this.aiExpand;
       this.queryParams.aiExpand = this.aiExpand;
-      // 不弹全局提示：按钮点亮/熄灭即是状态反馈，开关后立即重搜，结果变化自然可见
+      // 手动关闭：本次会话内组合检索不再自动开启，并给轻提示告知规则
+      this.aiExpandManuallyOff = !this.aiExpand;
       if (this.queryParams.keyword) {
         this.doSearch();
       }
@@ -898,6 +960,7 @@ export default {
       if (this.aiExpand) return;
       this.aiExpand = true;
       this.queryParams.aiExpand = true;
+      this.aiExpandManuallyOff = false;  // 用户主动开启，清除手动关闭标记
       this.doSearch();
     },
     // 部门筛选
@@ -973,7 +1036,8 @@ export default {
     },
     // 合并两路联想词（主查询下发 + 异步AI扩词）：去重并剔除已×掉的词；任意一路后返回都不丢另一路
     mergeAiTerms() {
-      const merged = [];
+      // 只增不减：从当前联想词开始，只追加新词（去重），避免点词后整表重建导致词被"删掉"
+      const merged = [...this.aiTerms];
       for (const w of [...(this.querysTerms || []), ...(this.aiAsyncWords || [])]) {
         if (w && !this.removedTerms.includes(w) && !merged.includes(w)) merged.push(w);
       }
@@ -1071,11 +1135,15 @@ export default {
     // 用该联想词重新检索
     searchByTerm(w) {
       if (!w) return;
-      this.removedTerms = [];   // 换词检索，重置已移除的联想词
+      const kw = (this.queryParams.keyword || '').trim();
+      // 已包含该词时不重复检索（避免重复点击反复刷新）
+      if (kw === w) return;
+      // 点词 = 用该词重搜（替换关键词），联想区保持稳定不重建
       this.queryParams.keyword = w;
       this.queryParams.pageNum = 1;
+      this.fromChipClick = true;   // 标记本次为点联想词触发，getList 里不重置联想词
       this.getList();
-      this.loadAiExpandAsync();  // 同步重新拉取 AI 扩词，避免点词后异步联想词丢失
+      this.loadAiExpandAsync();
     },
     // 入口卡片点击：按 authType 走单点登录跳转（与首页快捷入口一致）
     openEntrance() {
@@ -1159,7 +1227,9 @@ export default {
       }
       return row.results[0];
     },
-    resultTypeFormatter(val, types){
+    resultTypeFormatter(val, types, bizType){
+      // 协同办公结果固定显示来源标签
+      if (bizType === 'xtbg') return '协同办公';
       if (val === 'document') return '公文正文';
       if (val === 'attachments') return '公文附件';
       // content 字段来自 oa_publish_content，按真实分类(types)显示，不再一律“新闻内容”
@@ -1167,11 +1237,19 @@ export default {
       return m[String(types)] || '发布内容';
     },
     // 结果分类标签颜色
-    resultTypeTag(val, types) {
+    resultTypeTag(val, types, bizType) {
+      if (bizType === 'xtbg') return '';
       if (val === 'document') return 'primary';
       if (val === 'attachments') return 'info';
       const m = { '1': 'success', '2': 'success', '3': 'warning', '4': 'warning', '5': 'danger' };
       return m[String(types)] || 'info';
+    },
+    // 协同办公标记/拟稿人由后端经 params 透传（OaPublishContent 无对应字段），做顶层读取兜底
+    bizTypeOf(row){
+      return (row && row.params && row.params.bizType) || (row && row.bizType) || '';
+    },
+    collabUserName(row){
+      return (row && row.userName) || (row && row.params && row.params.userName) || '';
     },
     // 附件图标 + 颜色：按文件扩展名区分（PDF红/DOCX蓝/XLSX绿/OFD紫/其它灰）
     fileTypeIcon(title) {
@@ -1294,6 +1372,24 @@ export default {
     },
     toDetail(row) {
       console.log("toDetail>>>>>>>",row);
+      // 协同办公：先取完整流程数据写入 localStorage，再按协同办公列表"查看"的约定跳详情页
+      if (this.bizTypeOf(row) === 'xtbg') {
+        portalOfficeDetail(row.id).then(res => {
+          localStorage.setItem('officeDetail', JSON.stringify(res.data || row));
+          this.$router.push({
+            path: '/collaborative/officeDetail',
+            query: {
+              id: row.id,
+              operate: 'view',
+              metaTitle: '协同详情'
+            }
+          })
+        }).catch(err => {
+          console.error('协同办公详情加载失败', err);
+          this.$message.error('协同办公详情加载失败');
+        });
+        return;
+      }
       let types = this.queryParams.type;
       if(!types){
         types = row.types?row.types:'99'
@@ -1630,15 +1726,32 @@ export default {
   margin: 0;
 
   // 下拉组（现居 .fs-tabs-bar 内）：统一为「导航同款胶囊」，灰底无框与类别 tab 视觉一致
+  // 不换行，保持筛选组始终一行
   .fs-filter-right {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 8px;
 
     .fs-label {
       font-size: 13px;
       color: #909399;
+    }
+
+    // 小下拉（全文/仅标题、时间）不允许被压缩成只剩箭头，必须保住文字标签
+    .el-select {
+      flex-shrink: 0;
+    }
+
+    // 部门下拉外层弹性容器：宽屏最宽 320，窄屏可缩至 90，吸收筛选组的宽度变化
+    .fs-sel-dept-wrap {
+      display: inline-flex;
+      flex: 0 1 auto;
+      min-width: 90px;
+      max-width: 320px;
+    }
+    .fs-sel-dept {
+      width: 100% !important;
     }
 
     ::v-deep .el-input__inner {
@@ -1697,27 +1810,76 @@ export default {
   }
 
   // 类别标签 + 筛选工具一行布局：分类在左、筛选在右，分隔线横跨整行
+  // 任何宽度下都保持一行：页签放不下时横向滚动，筛选组固定不换行
   .fs-tabs-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 12px;
     border-bottom: 1px solid #f0f2f5;
     padding-bottom: 8px;
     margin-bottom: 14px;
 
-    // 空间不足时筛选组整体换行并右对齐（承接原 fs-filter-bar 的换行行为）
     .fs-filter-right {
       margin-left: auto;
+      flex-shrink: 0;
+    }
+  }
+
+  // 页签滚动容器：左右箭头 + 横向滚动页签，溢出时右缘渐隐（不再生硬截断半个字）
+  .fs-tabs-wrap {
+    display: flex;
+    align-items: center;
+    flex: 1 1 0;
+    min-width: 0;
+
+    &.is-overflow:not(.is-at-end) .fs-tabs {
+      mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+    }
+
+    .fs-tabs-arrow {
+      flex-shrink: 0;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      border-radius: 50%;
+      background: #f1f3f4;
+      color: #909399;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background .18s, color .18s, opacity .18s;
+      z-index: 2;
+
+      &:hover {
+        background: #0171b2;
+        color: #fff;
+      }
+
+      &:disabled {
+        opacity: .35;
+        cursor: default;
+        pointer-events: none;
+      }
     }
   }
 
   .fs-tabs {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 0;
     gap: 8px;
     position: relative;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
 
     // 共享滑动胶囊：激活态背景由它承担，随点击在 tab 间滑动
     .fs-tab-bg {
@@ -1734,6 +1896,8 @@ export default {
     .fs-tab {
       padding: 6px 14px;
       margin-right: 0;
+      flex-shrink: 0;
+      white-space: nowrap;
       font-size: 13px;
       color: #5f6368;
       background: #f1f3f4;
@@ -2455,9 +2619,10 @@ export default {
 .app-container-new {
   &.is-stuck {
     // 面板变弹性容器：三组一行，space-between 让左中右自然拉开间隔
+    // 不换行：页签横向滚动、搜索框可压缩、筛选组保持一行，避免窄屏上下叠加
     .fs-panel {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       align-items: center;
       justify-content: space-between;
       column-gap: 16px;
@@ -2465,7 +2630,11 @@ export default {
     }
 
     // 类别标签（左）：压缩成小胶囊；行内状态不显示底部分隔线
-    // flex:1 与右侧筛选组等宽，保证中间搜索框视觉居中（space-between 侧组不等宽会挤偏）
+    // 保底宽度，避免被搜索框/筛选组挤成一条细缝
+    .fs-tabs-wrap {
+      min-width: 140px;
+    }
+
     .fs-tabs {
       order: 1;
       flex: 1 1 0;
@@ -2517,20 +2686,22 @@ export default {
       }
     }
 
-    // 搜索框（中）：基准宽 520px，可缩不撑满
+    // 搜索框（中）：限宽可缩，优先给页签让位；彩虹光效保留（产品特色），四周留出光晕空间
     .fs-search-wrap {
       display: block;
-      flex: 0 1 520px;
+      flex: 0 1 400px;
       order: 2;
-      min-width: 0;
+      min-width: 160px;
       padding: 0;
       margin-top: 0;
+      margin-left: 6px;
+      margin-right: 6px;
     }
 
     .g-search {
       height: 34px;
       width: 100%;
-      max-width: 520px;
+      max-width: 100%;
       margin-bottom: 0;
     }
 
@@ -2546,6 +2717,8 @@ export default {
       display: none;
     }
 
+    // 与左侧页签组等宽（各 flex:1），保证中间搜索框视觉居中；
+    // 组内两个小下拉固定宽、部门下拉弹性收缩，整组不会被挤变形
     .fs-filter-right {
       order: 3;
       flex: 1 1 0;
@@ -2578,17 +2751,17 @@ export default {
       flex: 1 1 220px;
     }
 
-    // 下拉组允许被压缩，放不下时换行右对齐，不再硬撑一整行
+    // 下拉组不换行，保持一行右对齐
     .fs-filter-right {
       flex: 0 1 auto;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       justify-content: flex-end;
       row-gap: 6px;
     }
 
-    // 部门下拉内联固定 320px 在窄屏太占宽，改弹性宽度（需 !important 覆盖内联样式）
-    .fs-sel-dept {
-      width: 200px !important;
+    // 部门下拉在窄屏收窄外层容器，吸收空间变化
+    .fs-sel-dept-wrap {
+      max-width: 200px;
     }
 
     // 自定义日期段也同步收窄
@@ -2598,33 +2771,78 @@ export default {
   }
 }
 
-// ===== 超窄屏适配（<900px）：收缩态整行改为纵向堆叠，
-// 类别标签一行、搜索框独占整行、筛选下拉一行右对齐，避免搜索框被挤变形 =====
+// ===== 中等屏适配（<1400px）：收缩态部门下拉先收窄，给页签留出空间 =====
+@media (max-width: 1400px) {
+  .app-container-new.is-stuck {
+    .fs-sel-dept-wrap {
+      max-width: 180px;
+    }
+  }
+}
+
+// ===== 超窄屏适配（<900px）：仍保持一行不堆叠——搜索框与部门下拉进一步收窄，页签横向滚动 =====
 @media (max-width: 900px) {
   .app-container-new.is-stuck {
-    // 搜索框独立成行，占满整行宽度
     .fs-search-wrap {
-      flex: 1 1 100%;
+      flex: 1 1 160px;
       order: 2;
-      margin-top: 6px;
+      min-width: 140px;
     }
 
-    .g-search {
-      max-width: none;  // 解除 520px 上限，独占整行时铺满
+    .fs-sel-dept-wrap {
+      max-width: 140px;
     }
 
-    // 类别标签保持第一行
-    .fs-tabs {
-      order: 1;
+    .fs-sel-range {
+      width: 180px !important;
     }
 
-    // 筛选下拉放最后一行，右对齐
     .fs-filter-right {
       order: 3;
-      flex: 1 1 100%;
+      flex: 0 0 auto;
       justify-content: flex-end;
-      margin-top: 6px;
     }
+  }
+}
+</style>
+
+<style lang="scss">
+// AI 扩词关闭的小气泡提示（挂在 .g-search 内，绝对定位于按钮上方空白区，不遮挡页签/筛选器）
+.ai-close-tip {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  top: auto;
+  right: 96px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #5f6368;
+  background: #fff;
+  border: 1px solid #e6f3fa;
+  border-radius: 16px;
+  box-shadow: 0 6px 24px rgba(1, 113, 178, .14);
+
+  .el-icon-info {
+    color: #0171b2;
+    font-size: 13px;
+  }
+
+  // 气泡小三角（朝下指向 AI 按钮）
+  &::before {
+    content: '';
+    position: absolute;
+    bottom: -5px;
+    right: 60px;
+    width: 10px;
+    height: 10px;
+    background: #fff;
+    border-right: 1px solid #e6f3fa;
+    border-bottom: 1px solid #e6f3fa;
+    transform: rotate(45deg);
   }
 }
 </style>

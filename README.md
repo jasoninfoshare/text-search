@@ -12,6 +12,8 @@
 - **权限过滤**：按角色档位 + 共享人列表过滤公文可见性，无权限文档不出现在结果中
 - **拼音/首字母检索**：字母输入自动映射中文候选词
 - **搜索日志**：记录关键词/用户/零结果率，用于召回质量数据驱动优化
+- **系统入口卡片**：命中入口词典时结果页置顶展示系统直达卡片，支持统一认证码/专属 SSO/直连三种跳转模式
+- **新业务索引接入**：业务单据在增删改/撤下后事务提交再同步索引（异常只记日志不影响主业务），白名单灰度接入统一检索
 
 ## 技术栈
 
@@ -28,12 +30,15 @@ backend/src/main/java/com/example/search/
 │   └── DictController.java            # 词典/分词/同义词接口
 ├── service/                          # 业务服务
 │   ├── SemanticService.java           # 语义召回（向量检索）
-│   ├── DictService.java               # 本地词典/同义词/拼音
-│   └── SearchLogService.java          # 搜索日志记录
+│   ├── DictService.java               # 本地词典/同义词/拼音/系统入口匹配
+│   ├── SearchLogService.java          # 搜索日志记录
+│   └── OaCollaborativeOfficeServiceImpl.java  # 业务单据索引同步钩子（节选：事务提交后同步，异常不影响主业务）
+├── domain/
+│   └── es/OaCollaborativeOfficeEs.java        # 业务单据索引实体
 └── es/                               # ES 底层封装
     ├── config/                        # ES 客户端配置
     ├── entity/                        # 查询/排序/附件实体
-    └── service/impl/ElasticServiceImpl.java  # 检索查询构建（权限过滤、多词组合、标题提权）
+    └── service/impl/ElasticServiceImpl.java  # 检索查询构建（权限过滤、多词组合、标题提权、新业务索引接入）
 
 frontend/src/
 ├── views/fullsearch/index.vue         # 检索主页（搜索框/分类/结果/高亮）
