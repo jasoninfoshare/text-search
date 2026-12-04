@@ -82,7 +82,7 @@ def local_files():
     for line in git("ls-files", "-s").splitlines():
         meta, path = line.split("\t", 1)
         mode = meta.split()[0]
-        sha = git("hash-object", "--", path).strip()
+        sha = git("hash-object", "--no-filters", "--", path).strip()
         entries[path] = (mode, sha)
     return entries
 
