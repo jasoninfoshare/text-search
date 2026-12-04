@@ -71,7 +71,8 @@ def api_request(method, path, token, payload=None):
 
 def git(*args):
     return subprocess.run(
-        ["git", *args], cwd=REPO_DIR, capture_output=True, text=True, check=True
+        ["git", *args], cwd=REPO_DIR, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", check=True
     ).stdout
 
 

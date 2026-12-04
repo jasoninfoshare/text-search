@@ -872,8 +872,8 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 		//时间
 		String startTime = andConditions.get("startTime");
 		String endTime = andConditions.get("endTime");
-		// 发文部门筛选：oa 系用 publishDeptName，公文系用 draftUnit。
-		// 走 post_filter 而非 query 上下文：命中结果与总数照常过滤，但部门分面聚合（deptAgg/deptAgg2）不受影响——
+		// 发文部门筛选：oa 系用 publishDeptName/publish_dept_name，公文系用 draftUnit。
+		// 走 post_filter 而非 query 上下文：命中结果与总数照常过滤，但部门分面聚合（deptAgg/deptAgg2/deptAgg3）不受影响——
 		// 否则选中某部门后下拉里就只剩该部门，无法改选其他部门
 		String deptName = andConditions.get("deptName");
 		String deptNameAlias = andConditions.get("deptNameAlias");
@@ -881,11 +881,13 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 		if (StringUtils.isNotEmpty(deptName)) {
 			BoolQuery.Builder db = new BoolQuery.Builder()
 					.should(s -> s.term(t -> t.field("publishDeptName.keyword").value(deptName)))
+					.should(s -> s.term(t -> t.field("publish_dept_name.keyword").value(deptName)))
 					.should(s -> s.term(t -> t.field("draftUnit.keyword").value(deptName)));
 			// 裸名补全归口后的别名（如 办公室/党委办公室 → 公司本部>办公室/党委办公室）：
 			// 同一种部门在 ES 里有裸名和全路径两种存储格式，都要命中
 			if (StringUtils.isNotEmpty(deptNameAlias)) {
 				db.should(s -> s.term(t -> t.field("publishDeptName.keyword").value(deptNameAlias)))
+						.should(s -> s.term(t -> t.field("publish_dept_name.keyword").value(deptNameAlias)))
 						.should(s -> s.term(t -> t.field("draftUnit.keyword").value(deptNameAlias)));
 			}
 			db.minimumShouldMatch("1");
@@ -1088,10 +1090,11 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 				boolBuilder.must(q->q.term(t->t.field("docType").value(docType)));
 			}
 		}
-		// 敏感组管控：党委组织部/纪委办公室文档 + 敏感关键词标题，仅公司领导/敏感部门人员可见；
-		// admin/general_system_admin 等中层管理员同样排除（防止敏感任免/处分/薪酬文档被随意检索）
+		// 敏感组管控：系统管理员、公司领导及敏感部门人员可查看，其余人员按敏感组和敏感标题过滤
 		boolean canSeeSensitive = Arrays.stream(rolesArr).anyMatch(r ->
-				"general_company_leadership".equalsIgnoreCase(r) || "general_company_manager".equalsIgnoreCase(r) || "general_company_partysecretary".equalsIgnoreCase(r))
+				"admin".equalsIgnoreCase(r) || "general_system_admin".equalsIgnoreCase(r)
+						|| "general_company_leadership".equalsIgnoreCase(r) || "general_company_manager".equalsIgnoreCase(r)
+						|| "general_company_partysecretary".equalsIgnoreCase(r))
 				|| "true".equals(andConditions.get("roleSensitiveDept"));
 		log.info("[敏感组] canSeeSensitive={}", canSeeSensitive);
 		if (!canSeeSensitive) {
@@ -1271,6 +1274,7 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 								.collapse(cl -> cl.field("title.keyword"))
 								.aggregations("deptAgg", ag -> ag.terms(t -> t.field("publishDeptName.keyword").size(20)))
 								.aggregations("deptAgg2", ag -> ag.terms(t -> t.field("draftUnit.keyword").size(20)))
+								.aggregations("deptAgg3", ag -> ag.terms(t -> t.field("publish_dept_name.keyword").size(20)))
 								.query(q -> q.bool(query));
 							if (collabBoost != null) {
 								s.indicesBoost(collabBoost);
@@ -1649,7 +1653,7 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 			}
 			//	1全文，2标题
 			if(method.equals("1")){
-				if(!hasContent){
+				if(!hasContent && !hasTitle){
 					continue;
 				}
 			}else {
@@ -1743,7 +1747,7 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 		result.put("total", __uniqTotal);
 		result.put("data", mapList);
 		result.put("matchedExpandTerms", new ArrayList<>(matchedExpandTerms));
-		// 部门聚合，用于高级筛选：oa 系用 publishDeptName，公文系用 draftUnit，合并去重
+		// 部门聚合，用于高级筛选：oa 系用 publishDeptName/publish_dept_name，公文系用 draftUnit，合并去重
 		try {
 			Set<String> deptSet = new LinkedHashSet<>();
 			if (response.aggregations() != null) {
@@ -1752,6 +1756,9 @@ public class ElasticServiceImpl<T> implements ElasticService<T> {
 				}
 				if (response.aggregations().get("deptAgg2") != null) {
 					response.aggregations().get("deptAgg2").sterms().buckets().array().forEach(b -> deptSet.add(b.key().stringValue()));
+				}
+				if (response.aggregations().get("deptAgg3") != null) {
+					response.aggregations().get("deptAgg3").sterms().buckets().array().forEach(b -> deptSet.add(b.key().stringValue()));
 				}
 			}
 			// 聚合为空时，从结果集直接提取

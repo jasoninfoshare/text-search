@@ -1,13 +1,17 @@
 # 全文检索功能（Full-Text Search）
 
-企业级全文检索子系统，支持公文/公告/新闻的统一检索、AI 扩词、语义召回、权限过滤。
+企业级全文检索子系统，支持公文/公告/新闻的统一检索、菜单快捷导航、AI 扩词、语义召回和权限过滤。
 
 > 本仓库为功能节选（个人开发模块），已脱敏：内网地址、企业名称、凭据均已替换为占位符，仅供技术参考。
 
 ## 功能特性
 
 - **统一检索**：公文、新闻、子公司动态、通知公告、信息公开一站式搜索
+- **顶部统一搜索框**：菜单快捷导航与全文检索共用入口，结果页不重复显示大搜索框
+- **菜单快捷导航**：读取当前用户动态路由，支持多级菜单、父级路径、模糊匹配和键盘上下键选择
 - **AI 扩词**：基于大模型的关键词联想/同义词扩展（弱口令→弱密码），本地同义词表优先、模型兜底
+- **扩词状态联动**：顶部开关与结果页双向同步；逗号组合检索首次自动开启，手动关闭后不再强制开启
+- **自适应防遮挡**：实时测量左右区域，搜索框只使用剩余空间；窄框隐藏占位提示和扩词按钮，保留输入与搜索图标
 - **语义召回**：Embedding 向量化 + Milvus 向量库 + Reranker 精排，字面召回不足时语义补位
 - **权限过滤**：按角色档位 + 共享人列表过滤公文可见性，无权限文档不出现在结果中
 - **拼音/首字母检索**：字母输入自动映射中文候选词
@@ -41,9 +45,12 @@ backend/src/main/java/com/example/search/
     └── service/impl/ElasticServiceImpl.java  # 检索查询构建（权限过滤、多词组合、标题提权、新业务索引接入）
 
 frontend/src/
-├── views/fullsearch/index.vue         # 检索主页（搜索框/分类/结果/高亮）
+├── layout/components/NavbarSearch.vue # 顶部统一搜索（菜单导航/AI 联动/防遮挡/局部提示）
+├── views/fullsearch/index.vue         # 检索主页（分类/筛选/结果/高亮）
 └── api/fullSearch/fullSecrch.js       # 检索 API
 ```
+
+`NavbarSearch.vue` 为可嵌入现有布局的功能组件：放在 `.navbar .right-menu .avatar-wrapper` 内，并依赖 `permission.sidebarRouters`。与结果页通过 `full-search-state-changed`、`full-search-ai-toggle-requested` 两个事件同步。
 
 ## 脱敏说明
 
@@ -64,7 +71,9 @@ frontend/src/
 
 ## 核心实现要点
 
-- **权限过滤**：角色分档（公司领导全量 / 分公司按 tenantId / 部门主任按 deptId / 普通员工按共享人 userIds），fail-closed；
+- **权限过滤**：系统管理员/公司领导全量、分公司按 tenantId、部门主任按 deptId、普通员工按共享人 userIds，fail-closed；
 - **召回分层**：精确匹配 → 本地同义词/模板 → 拼音 → AI 模型兜底 → 语义向量召回，逐层降级且互不污染；
 - **多词组合**：组内同义词 OR、组间 AND，避免泛词组合淹没；
+- **部门兼容**：筛选与聚合同时兼容 `publishDeptName`、`publish_dept_name` 和 `draftUnit`；
+- **标题命中保留**：全文模式下无正文但有标题的命中仍正常展示，避免总数与列表不一致；
 - **标题提权**：constant_score 常量提权，标题命中排最前，不受正文词频累积影响。

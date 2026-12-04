@@ -1,58 +1,7 @@
 <template>
   <div class="app-container-new" :class="{ 'is-stuck': searchStuck }" style="padding-bottom: 0px; background: #f5f6f8">
     <div class="fs-panel">
-    <div class="fs-search-wrap">
-      <div class="g-search" :class="{ 'is-focus': sugVisible, 'ai-enabled': aiExpand }">
-      <span class="g-search-glow" aria-hidden="true"></span>
-      <span class="g-search-ring" aria-hidden="true"></span>
-      <span class="g-search-fill" aria-hidden="true"></span>
-      <input
-        ref="searchInput"
-        v-model="queryParams.keyword"
-        class="g-search-input"
-        type="text"
-        placeholder="输入关键词，多关键词以逗号分隔"
-        @focus="onSearchFocus"
-        @input="onSearchInput"
-        @keydown.down.prevent="moveSug(1)"
-        @keydown.up.prevent="moveSug(-1)"
-        @keydown.enter="onSearchEnter"
-        @keydown.esc="closeSug"
-        @blur="onSearchBlur"
-      />
-      <i v-show="queryParams.keyword" class="el-icon-circle-close g-search-clear" @mousedown.prevent="clearKeyword"></i>
-      <button
-        class="g-search-ai-toggle"
-        :class="{ active: aiExpand }"
-        :title="aiExpand ? 'AI 扩词已开启，点击关闭' : '点击开启 AI 扩词'"
-        @click="toggleAiExpand"
-      >
-        <span class="ai-dot"></span>
-        <span class="ai-label">AI 扩词</span>
-      </button>
-      <div v-if="!aiExpand && aiExpandManuallyOff" class="ai-close-tip">
-        <i class="el-icon-info"></i>已关闭，组合检索不再自动开启
-      </div>
-      <button class="g-search-btn" @click="doSearch">
-        <i class="el-icon-search"></i>
-        <span>搜索</span>
-      </button>
-      <ul v-show="sugVisible && suggestions.length" class="g-suggest">
-        <li
-          v-for="(s, i) in suggestions"
-          :key="i"
-          :class="{ active: i === sugIndex }"
-          @mousedown.prevent="selectSug(s)"
-          @mouseenter="sugIndex = i"
-        >
-          <i class="g-suggest-lead" :class="s.type === 'hot' ? 'el-icon-data-analysis' : 'el-icon-time'"></i>
-          <span class="g-suggest-text">{{ s.text }}</span>
-          <span v-if="s.type === 'hot'" class="g-suggest-tag hot">热门</span>
-          <i v-if="s.type === 'history'" class="el-icon-close g-suggest-del" title="删除该历史" @mousedown.prevent.stop="delHistory(s.text)"></i>
-        </li>
-      </ul>
-    </div>
-    </div>
+
     <div class="fs-filter">
       <!-- 类别标签 + 筛选工具：Google 式一行布局（分类在左、筛选在右） -->
       <div class="fs-tabs-bar">
@@ -190,7 +139,7 @@
                 <span v-if="item.createTime || item.publishTime" class="meta-item"><i class="el-icon-time"></i>{{ String(item.createTime || item.publishTime).substring(0,10) }}</span>
                 <span v-if="bizTypeOf(item) === 'xtbg' && item.publishDeptName" class="meta-item"><i class="el-icon-office-building"></i>{{ item.publishDeptName }}</span>
                 <span v-if="bizTypeOf(item) === 'xtbg' && collabUserName(item)" class="meta-item"><i class="el-icon-user"></i>{{ collabUserName(item) }}</span>
-                <span v-if="item.results.length > 1" class="meta-more">命中 {{ item.results.length - 1 }} 处</span>
+                <span v-if="item.results.length > 1" class="meta-more">另有 {{ item.results.length - 1 }} 段相关内容</span>
                 <span v-if="item.params && item.params.semanticOnly" class="semantic-badge" title="语义召回补充：内容与搜索词相关，但不含搜索词原文">语义相关</span>
               </div>
             </div>
@@ -410,6 +359,10 @@ export default {
       this.updateMainTabBg();
       this.updateSubtabInk();
       this.updateTabsOverflow();
+      this.$root.$emit('full-search-state-changed', {
+        keyword: (this.queryParams.keyword || '').trim(),
+        aiExpand: this.aiExpand
+      });
     });
     // 窗口尺寸变化时重新测量指示器位置与页签溢出状态
     this._tabResizeHandler = () => { this.updateMainTabBg(); this.updateSubtabInk(); this.updateTabsOverflow(); };
@@ -424,8 +377,10 @@ export default {
       });
     };
     window.addEventListener('scroll', this._tabScrollHandler, { passive: true });
+    this.$root.$on('full-search-ai-toggle-requested', this.setAiExpandFromNavbar);
   },
   beforeDestroy() {
+    this.$root.$off('full-search-ai-toggle-requested', this.setAiExpandFromNavbar);
     if (this._tabResizeHandler) window.removeEventListener('resize', this._tabResizeHandler);
     if (this._tabScrollHandler) {
       window.removeEventListener('scroll', this._tabScrollHandler);
@@ -666,6 +621,10 @@ export default {
     getList(append = false) {
       // 排序固定按时间（页面上不提供相关度入口）
       this.queryParams.sort = 'time';
+      this.$root.$emit('full-search-state-changed', {
+        keyword: (this.queryParams.keyword || '').trim(),
+        aiExpand: this.aiExpand
+      });
       // 无关键词不查询：列表保持空态，只展示"输入关键词开始全文检索"
       if (!append && !(this.queryParams.keyword || '').trim()) {
         this.dataList = [];
@@ -947,12 +906,19 @@ export default {
     },
     // 切换 AI 扩词开关
     toggleAiExpand() {
-      this.aiExpand = !this.aiExpand;
-      this.queryParams.aiExpand = this.aiExpand;
+      this.setAiExpandFromNavbar(!this.aiExpand);
+    },
+    setAiExpandFromNavbar(value) {
+      const next = Boolean(value);
+      if (next === this.aiExpand) return;
+      this.aiExpand = next;
+      this.queryParams.aiExpand = next;
       // 手动关闭：本次会话内组合检索不再自动开启，并给轻提示告知规则
-      this.aiExpandManuallyOff = !this.aiExpand;
+      this.aiExpandManuallyOff = !next;
       if (this.queryParams.keyword) {
         this.doSearch();
+      } else {
+        this.$root.$emit('full-search-state-changed', { keyword: '', aiExpand: next });
       }
     },
     // 零结果时一键开启 AI 扩词并重搜（空结果页 CTA）
