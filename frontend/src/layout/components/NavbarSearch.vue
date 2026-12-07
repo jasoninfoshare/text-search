@@ -43,7 +43,10 @@
     <div v-if="showMenuSuggestions" id="nav-menu-suggestions" class="nav-menu-suggestions" role="listbox">
       <div class="nav-menu-suggestions-title">
         <span>菜单快捷入口</span>
-        <span v-if="menuSuggestions.length" class="nav-menu-count">{{ menuSuggestions.length }}</span>
+        <span class="nav-menu-header-meta">
+          <span class="nav-menu-keyboard-hint">↑↓ 选择 · Enter 打开</span>
+          <span v-if="menuSuggestions.length" class="nav-menu-count">{{ menuSuggestions.length }}</span>
+        </span>
       </div>
       <div v-if="menuSuggestions.length" class="nav-menu-options">
         <button
@@ -63,13 +66,20 @@
             <i v-else class="el-icon-menu"></i>
           </span>
           <span class="nav-menu-option-text">
-            <span class="nav-menu-option-title">{{ item.title }}</span>
-            <span v-if="item.parents.length" class="nav-menu-option-path">{{ item.parents.join(' / ') }}</span>
+            <span class="nav-menu-option-title">
+              <span v-for="(part, partIndex) in menuTextParts(item.title)" :key="partIndex" :class="{ 'is-match': part.matched }">{{ part.text }}</span>
+            </span>
+            <span v-if="item.parents.length" class="nav-menu-option-path">
+              <span v-for="(part, partIndex) in menuTextParts(item.parents.join(' / '))" :key="partIndex" :class="{ 'is-match': part.matched }">{{ part.text }}</span>
+            </span>
           </span>
           <i class="el-icon-right nav-menu-option-arrow"></i>
         </button>
       </div>
       <div v-else class="nav-menu-empty">未找到匹配菜单，可尝试全文检索</div>
+      <div v-if="menuSuggestions.length > 8" class="nav-menu-result-note">
+        共 {{ menuSuggestions.length }} 条，滚动查看全部<span v-if="menuSuggestions.length > 20">，继续输入可缩小范围</span>
+      </div>
       <button type="button" class="nav-menu-fullsearch" @mousedown.prevent="navSearch">
         <i class="el-icon-search"></i>
         <span>按 Enter 查看“{{ navKeyword.trim() }}”的全文检索结果</span>
@@ -164,7 +174,6 @@ export default {
         .map(item => ({ item, score: menuMatchScore(item, keyword) }))
         .filter(result => result.score >= 0)
         .sort((a, b) => a.score - b.score || a.item.title.length - b.item.title.length)
-        .slice(0, 8)
         .map(result => result.item)
     }
   },
@@ -237,12 +246,37 @@ export default {
     selectMenuOption(index) {
       this.activeMenuIndex = index
     },
+    menuTextParts(text) {
+      const source = String(text || '')
+      const keyword = this.navKeyword.trim().toLowerCase()
+      if (!keyword) return [{ text: source, matched: false }]
+      const lower = source.toLowerCase()
+      const direct = lower.indexOf(keyword)
+      if (direct >= 0) {
+        return [
+          { text: source.slice(0, direct), matched: false },
+          { text: source.slice(direct, direct + keyword.length), matched: true },
+          { text: source.slice(direct + keyword.length), matched: false }
+        ].filter(part => part.text)
+      }
+      if (!isSubsequence(keyword, lower)) return [{ text: source, matched: false }]
+      let index = 0
+      return Array.from(source).map(char => {
+        const matched = index < keyword.length && char.toLowerCase() === keyword[index]
+        if (matched) index += 1
+        return { text: char, matched }
+      })
+    },
     moveMenuActive(step) {
       if (!this.navKeyword.trim() || !this.menuSuggestions.length) return
       this.showMenuSuggestions = true
       this.menuNavigated = true
       const count = this.menuSuggestions.length
       this.activeMenuIndex = (this.activeMenuIndex + step + count) % count
+      this.$nextTick(() => {
+        const active = document.getElementById(`nav-menu-option-${this.activeMenuIndex}`)
+        if (active) active.scrollIntoView({ block: 'nearest' })
+      })
     },
     handleNavEnter() {
       if (this.showMenuSuggestions && this.menuNavigated && this.menuSuggestions[this.activeMenuIndex]) {
@@ -455,6 +489,18 @@ export default {
     font-size: 12px;
   }
 
+  .nav-menu-header-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .nav-menu-keyboard-hint {
+    color: #9aa4b2;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
   .nav-menu-count {
     min-width: 20px;
     padding: 0 6px;
@@ -464,7 +510,22 @@ export default {
     text-align: center;
   }
 
-  .nav-menu-options { padding: 0 7px 6px; }
+  .nav-menu-options {
+    max-height: clamp(220px, calc(100vh - 220px), 480px);
+    padding: 0 7px 6px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #c4d5e2 transparent;
+
+    &::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: #c4d5e2;
+      border-radius: 6px;
+    }
+  }
 
   .nav-menu-option {
     display: flex;
@@ -508,6 +569,11 @@ export default {
     font-size: 13px;
     text-overflow: ellipsis;
     white-space: nowrap;
+
+    .is-match {
+      color: #0171b2;
+      font-weight: 600;
+    }
   }
 
   .nav-menu-option-path {
@@ -516,6 +582,11 @@ export default {
     font-size: 11px;
     text-overflow: ellipsis;
     white-space: nowrap;
+
+    .is-match {
+      color: #2d86b5;
+      font-weight: 500;
+    }
   }
 
   .nav-menu-option-arrow { color: #b0b8c3; }
@@ -524,6 +595,16 @@ export default {
     padding: 20px 16px;
     color: #9aa0a6;
     font-size: 12px;
+    text-align: center;
+  }
+
+  .nav-menu-result-note {
+    padding: 7px 16px;
+    border-top: 1px solid #eef1f4;
+    background: #fafcfd;
+    color: #8a94a3;
+    font-size: 11px;
+    line-height: 16px;
     text-align: center;
   }
 
@@ -576,6 +657,12 @@ export default {
       background: #fff;
       transform: rotate(45deg);
     }
+  }
+}
+
+@media screen and (max-width: 1300px) {
+  .navbar .nav-menu-keyboard-hint {
+    display: none;
   }
 }
 
