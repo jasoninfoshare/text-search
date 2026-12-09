@@ -452,7 +452,8 @@ export default {
     let obj = {
       ...this.queryParams,
       startTime,
-      endTime
+      endTime,
+      datePreset: this.datePreset
     }
     localStorage.setItem('full_serach_query_params', JSON.stringify(obj));
   },
@@ -584,7 +585,7 @@ export default {
         console.error("ativated Failed to parse stroeParams", e);
         template = {};
       }
-      const {keyword, method, type, docType, startTime, endTime,pageNum,pageSize, sort} = template;
+      const {keyword, method, type, docType, startTime, endTime,pageNum,pageSize, sort, deptName, datePreset} = template;
       // 设置 queryParams，保留当前 AI 扩词开关状态
       const currentAiExpand = this.queryParams.aiExpand;
       this.queryParams = {
@@ -595,11 +596,14 @@ export default {
         sort: sort || 'time',
         pageNum: pageNum || 1,
         pageSize: pageSize || 20,
+        deptName: deptName || '',
         aiExpand: currentAiExpand,
       };
       if(!this.queryParams.type){
         this.queryParams.type = ''
       }
+      this.selectedDept = deptName || '';
+      this.datePreset = datePreset || (startTime ? 'custom' : '');
       // 设置 times
       if (startTime) {
         this.times = [startTime, endTime || '']; // 如果 endTime 不存在，可以设置为空字符串或其他默认值
